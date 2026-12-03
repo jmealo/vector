@@ -5,7 +5,7 @@ components: sources: nats: {
 
 	features: {
 		auto_generated:   true
-		acknowledgements: false
+		acknowledgements: true
 		collect: {
 			checkpoint: enabled: false
 			from: components._nats.features.collect.from
@@ -75,5 +75,28 @@ components: sources: nats: {
 		}
 	}
 
-	how_it_works: components._nats.how_it_works
+	how_it_works: components._nats.how_it_works & {
+		jetstream_acknowledgements: {
+			title: "End-to-end acknowledgements with JetStream"
+			body: """
+				When a sink connected to this source has `acknowledgements` enabled, a
+				JetStream message is acknowledged only after all of its events are delivered.
+				While they are in flight, Vector extends the message's acknowledgement deadline.
+				A message whose events fail is not acknowledged, and JetStream delivers it again
+				after the consumer's `ack_wait` (or `backoff`), up to its `max_deliver`.
+
+				The consumer must use the `explicit` acknowledgement policy. The source does not
+				start otherwise.
+
+				Vector can only extend the deadline of messages it has taken from the NATS client.
+				Messages that the client has already pulled, but that Vector has not yet read
+				because a sink is slow or down, are delivered again once their deadline passes.
+				This causes duplicate events, not loss. To limit it, set
+				`jetstream.batch_config.batch` to a small value and set the consumer's `ack_wait`
+				longer than the sink stalls you expect.
+
+				Core NATS subscriptions have no acknowledgements and remain best effort.
+				"""
+		}
+	}
 }

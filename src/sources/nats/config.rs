@@ -1,5 +1,6 @@
 use async_nats::jetstream::{
-    consumer::StreamError as ConsumerStreamError, context::GetStreamError,
+    consumer::{AckPolicy, StreamError as ConsumerStreamError},
+    context::GetStreamError,
 };
 use snafu::{ResultExt, Snafu};
 use vector_lib::{
@@ -12,7 +13,9 @@ use vrl::value::Kind;
 
 use crate::{
     codecs::DecodingConfig,
-    config::{GenerateConfig, SourceConfig, SourceContext, SourceOutput},
+    config::{
+        GenerateConfig, SourceAcknowledgementsConfig, SourceConfig, SourceContext, SourceOutput,
+    },
     nats::{NatsAuthConfig, NatsConfigError, from_tls_auth_config},
     serde::{default_decoding, default_framing_message_based},
     sources::{
@@ -39,6 +42,11 @@ pub enum BuildError {
     Consumer { source: async_nats::Error },
     #[snafu(display("Failed to retrieve messages from NATS consumer: {}", source))]
     Messages { source: ConsumerStreamError },
+    #[snafu(display(
+        "End-to-end acknowledgements require a NATS consumer with the `explicit` ack policy, found {:?}",
+        policy
+    ))]
+    InvalidAckPolicy { policy: AckPolicy },
 }
 
 /// Batch settings for a JetStream pull consumer.
@@ -201,13 +209,17 @@ impl SourceConfig for NatsSourceConfig {
 
         match self.mode() {
             NatsMode::JetStream(js_config) => {
+                let acknowledgements =
+                    cx.do_acknowledgements(SourceAcknowledgementsConfig::DEFAULT);
                 let connection = self.connect().await?;
-                let messages = create_consumer_stream(&connection, js_config).await?;
+                let (messages, ack_deadline) =
+                    create_consumer_stream(&connection, js_config, acknowledgements).await?;
 
                 Ok(crate::sources::source_with_error(run_nats_jetstream(
                     self.clone(),
                     connection,
                     messages,
+                    acknowledgements.then_some(ack_deadline),
                     decoder,
                     log_namespace,
                     cx.shutdown,
@@ -255,10 +267,9 @@ impl SourceConfig for NatsSourceConfig {
         )]
     }
 
-    // JetStream messages are acked once they reach the topology, not when a sink confirms
-    // delivery, so end-to-end acknowledgements are not supported.
+    // Core NATS has no acks. JetStream messages are acked once their events are delivered.
     fn can_acknowledge(&self) -> bool {
-        false
+        self.jetstream.is_some()
     }
 }
 
@@ -327,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn does_not_claim_end_to_end_acknowledgements() {
+    fn claims_end_to_end_acknowledgements_for_jetstream_only() {
         let core = NatsSourceConfig::default();
         let jetstream = NatsSourceConfig {
             jetstream: Some(JetStreamConfig::default()),
@@ -335,7 +346,7 @@ mod tests {
         };
 
         assert!(!core.can_acknowledge());
-        assert!(!jetstream.can_acknowledge());
+        assert!(jetstream.can_acknowledge());
     }
 
     #[test]

@@ -876,9 +876,10 @@ async fn nats_jetstream_shutdown_during_recovery() {
 
     let connection = conf.connect().await.unwrap();
     let js_config = conf.jetstream.clone().unwrap();
-    let initial_messages = create_consumer_stream(&connection, &js_config)
+    let initial_messages = create_consumer_stream(&connection, &js_config, false)
         .await
-        .unwrap();
+        .unwrap()
+        .0;
 
     let decoder = DecodingConfig::new(
         conf.framing.clone(),
@@ -894,6 +895,7 @@ async fn nats_jetstream_shutdown_during_recovery() {
         conf.clone(),
         connection,
         initial_messages,
+        None,
         decoder,
         LogNamespace::Legacy,
         shutdown_signal,
@@ -1005,9 +1007,10 @@ async fn nats_jetstream_shutdown_during_consumption() {
 
     let connection = conf.connect().await.unwrap();
     let js_config = conf.jetstream.clone().unwrap();
-    let initial_messages = create_consumer_stream(&connection, &js_config)
+    let initial_messages = create_consumer_stream(&connection, &js_config, false)
         .await
-        .unwrap();
+        .unwrap()
+        .0;
 
     let decoder = DecodingConfig::new(
         conf.framing.clone(),
@@ -1023,6 +1026,7 @@ async fn nats_jetstream_shutdown_during_consumption() {
         conf.clone(),
         connection,
         initial_messages,
+        None,
         decoder,
         LogNamespace::Legacy,
         shutdown_signal,
@@ -1174,5 +1178,332 @@ async fn nats_jetstream_backoff_resets_after_recovery() {
     assert!(
         round2_elapsed < std::time::Duration::from_secs(15),
         "Second recovery took {round2_elapsed:?}, suggesting backoff did not reset"
+    );
+}
+
+/// A running JetStream source with end-to-end acknowledgements enabled.
+///
+/// Events come out of `rx` with their finalizers attached, so a test decides when and how each
+/// one is finalized by updating its status and dropping it.
+struct AckTestSource {
+    js: async_nats::jetstream::Context,
+    consumer: async_nats::jetstream::consumer::PullConsumer,
+    subject: String,
+    rx: futures::stream::BoxStream<'static, crate::event::Event>,
+    shutdown: crate::shutdown::SourceShutdownCoordinator,
+    source: tokio::task::JoinHandle<Result<(), crate::sources::SourceError>>,
+}
+
+const ACK_TEST_ACK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl AckTestSource {
+    async fn start(
+        ack_policy: async_nats::jetstream::consumer::AckPolicy,
+    ) -> Result<Self, crate::Error> {
+        Self::start_with_decoding(ack_policy, default_decoding()).await
+    }
+
+    async fn start_with_decoding(
+        ack_policy: async_nats::jetstream::consumer::AckPolicy,
+        decoding: vector_lib::codecs::decoding::DeserializerConfig,
+    ) -> Result<Self, crate::Error> {
+        Self::start_with(ack_policy, decoding, ACK_TEST_ACK_WAIT).await
+    }
+
+    async fn start_with(
+        ack_policy: async_nats::jetstream::consumer::AckPolicy,
+        decoding: vector_lib::codecs::decoding::DeserializerConfig,
+        ack_wait: std::time::Duration,
+    ) -> Result<Self, crate::Error> {
+        use futures::StreamExt;
+
+        let url = std::env::var("NATS_JETSTREAM_ADDRESS")
+            .unwrap_or_else(|_| "nats://localhost:4222".to_string());
+        let (subject, stream_name, consumer_name) = random_jetstream_id("test_ack");
+
+        let client = async_nats::connect(&url).await.unwrap();
+        let js = async_nats::jetstream::new(client);
+        let stream = js
+            .get_or_create_stream(async_nats::jetstream::stream::Config {
+                name: stream_name.clone(),
+                subjects: vec![subject.clone()],
+                storage: StorageType::Memory,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let consumer = stream
+            .create_consumer(async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(consumer_name.clone()),
+                ack_policy,
+                ack_wait,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let conf = NatsSourceConfig {
+            url,
+            subject: subject.clone(),
+            framing: default_framing_message_based(),
+            decoding,
+            subject_key_field: default_subject_key_field(),
+            jetstream: Some(JetStreamConfig {
+                stream: stream_name,
+                consumer: consumer_name,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let (tx, rx) = SourceSender::new_test();
+        let (mut cx, shutdown) =
+            SourceContext::new_shutdown(&crate::config::ComponentKey::from("nats_ack"), tx);
+        cx.acknowledgements = true;
+        let source = tokio::spawn(conf.build(cx).await?);
+
+        Ok(Self {
+            js,
+            consumer,
+            subject,
+            rx: rx.boxed(),
+            shutdown,
+            source,
+        })
+    }
+
+    /// Deletes the consumer and creates it again with a different ack deadline, which makes the
+    /// source recover onto the new consumer.
+    async fn replace_consumer(&mut self, ack_wait: std::time::Duration) {
+        let info = self.consumer.cached_info();
+        let (stream_name, consumer_name) = (info.stream_name.clone(), info.name.clone());
+        let stream = self.js.get_stream(&stream_name).await.unwrap();
+        stream.delete_consumer(&consumer_name).await.unwrap();
+        // Give the pull loop time to see that its consumer is gone.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        self.consumer = stream
+            .create_consumer(async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(consumer_name),
+                ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+                ack_wait,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn publish(&self, payload: &'static str) {
+        self.js
+            .publish(self.subject.clone(), Bytes::from_static(payload.as_bytes()))
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
+
+    async fn next_event(&mut self) -> crate::event::Event {
+        use futures::StreamExt;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.rx.next())
+            .await
+            .expect("Timed out waiting for an event")
+            .expect("Source output closed")
+    }
+
+    /// The number of messages the server has delivered and not seen acked.
+    async fn ack_pending(&mut self) -> usize {
+        self.consumer.info().await.unwrap().num_ack_pending
+    }
+
+    async fn wait_for_ack_pending(&mut self, expected: usize) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.ack_pending().await != expected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "ack pending did not reach {expected}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn message_of(event: &crate::event::Event) -> String {
+    event.as_log()[log_schema().message_key().unwrap().to_string()]
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The message stays unacked, and is not redelivered, for as long as its event is in the
+/// topology, even well past the consumer's ack deadline. It is acked once the event is delivered.
+#[tokio::test]
+async fn nats_jetstream_ack_waits_for_delivery() {
+    use futures::StreamExt;
+
+    let mut h = AckTestSource::start(async_nats::jetstream::consumer::AckPolicy::Explicit)
+        .await
+        .unwrap();
+    h.publish("held").await;
+    let event = h.next_event().await;
+    assert_eq!(message_of(&event), "held");
+
+    let redelivery = tokio::time::timeout(ACK_TEST_ACK_WAIT * 5, h.rx.next()).await;
+    assert!(
+        redelivery.is_err(),
+        "message was redelivered while its event was still in flight"
+    );
+    assert_eq!(h.ack_pending().await, 1);
+
+    drop(event);
+    h.wait_for_ack_pending(0).await;
+}
+
+/// A message that is stuck behind downstream backpressure, before its events are even handed
+/// over, still has its ack deadline extended.
+#[tokio::test]
+async fn nats_jetstream_extends_deadline_while_output_is_blocked() {
+    use futures::StreamExt;
+
+    // One more message than the test output buffers, so that the source blocks on the last one.
+    const MESSAGES: usize = 101;
+
+    let mut h = AckTestSource::start(async_nats::jetstream::consumer::AckPolicy::Explicit)
+        .await
+        .unwrap();
+    for _ in 0..MESSAGES {
+        h.publish("queued").await;
+    }
+
+    tokio::time::sleep(ACK_TEST_ACK_WAIT * 4).await;
+    for _ in 0..MESSAGES {
+        drop(h.next_event().await);
+    }
+
+    // A redelivered message would arrive as one more event.
+    let extra = tokio::time::timeout(ACK_TEST_ACK_WAIT * 2, h.rx.next()).await;
+    assert!(
+        extra.is_err(),
+        "a message was redelivered while blocked on output"
+    );
+    h.wait_for_ack_pending(0).await;
+}
+
+/// When the consumer comes back with a shorter ack deadline, the source extends deadlines at the
+/// new rate instead of the one it started with.
+#[tokio::test]
+async fn nats_jetstream_follows_ack_deadline_of_recreated_consumer() {
+    use futures::StreamExt;
+
+    let mut h = AckTestSource::start_with(
+        async_nats::jetstream::consumer::AckPolicy::Explicit,
+        default_decoding(),
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    h.replace_consumer(ACK_TEST_ACK_WAIT).await;
+
+    h.publish("held").await;
+    let event = tokio::time::timeout(std::time::Duration::from_secs(20), h.rx.next())
+        .await
+        .expect("Source did not recover onto the recreated consumer")
+        .expect("Source output closed");
+    assert_eq!(message_of(&event), "held");
+
+    let redelivery = tokio::time::timeout(ACK_TEST_ACK_WAIT * 5, h.rx.next()).await;
+    assert!(
+        redelivery.is_err(),
+        "message was redelivered: the source kept the ack deadline of the old consumer"
+    );
+
+    drop(event);
+    h.wait_for_ack_pending(0).await;
+}
+
+/// A message whose event fails downstream is not acked, so the server delivers it again.
+#[tokio::test]
+async fn nats_jetstream_redelivers_after_downstream_error() {
+    use vector_lib::event::EventStatus;
+
+    let mut h = AckTestSource::start(async_nats::jetstream::consumer::AckPolicy::Explicit)
+        .await
+        .unwrap();
+    h.publish("retried").await;
+
+    let first = h.next_event().await;
+    first.metadata().update_status(EventStatus::Errored);
+    drop(first);
+
+    let second = h.next_event().await;
+    assert_eq!(message_of(&second), "retried");
+    assert_eq!(h.ack_pending().await, 1);
+
+    drop(second);
+    h.wait_for_ack_pending(0).await;
+}
+
+/// A message that cannot be decoded produces no events. It is still not acked, so the server
+/// keeps it and delivers it again.
+#[tokio::test]
+async fn nats_jetstream_does_not_ack_undecodable_message() {
+    let mut h = AckTestSource::start_with_decoding(
+        async_nats::jetstream::consumer::AckPolicy::Explicit,
+        vector_lib::codecs::decoding::DeserializerConfig::Json(
+            vector_lib::codecs::JsonDeserializerConfig::default(),
+        ),
+    )
+    .await
+    .unwrap();
+    h.publish("not json").await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.consumer.info().await.unwrap().num_redelivered == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "undecodable message was not redelivered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(h.ack_pending().await, 1);
+}
+
+/// On shutdown the source waits for events already in the topology and acks their messages.
+#[tokio::test]
+async fn nats_jetstream_shutdown_settles_in_flight_messages() {
+    let mut h = AckTestSource::start(async_nats::jetstream::consumer::AckPolicy::Explicit)
+        .await
+        .unwrap();
+    h.publish("in flight").await;
+    let event = h.next_event().await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let shutdown_done = h
+        .shutdown
+        .shutdown_source(&crate::config::ComponentKey::from("nats_ack"), deadline);
+    tokio::time::sleep(ACK_TEST_ACK_WAIT).await;
+    assert!(
+        !h.source.is_finished(),
+        "source stopped before its in-flight message was settled"
+    );
+
+    drop(event);
+    assert!(shutdown_done.await, "source did not shut down in time");
+    h.wait_for_ack_pending(0).await;
+}
+
+/// With `AckPolicy::All`, acking one message would also settle earlier, undelivered ones, so the
+/// source refuses to start.
+#[tokio::test]
+async fn nats_jetstream_acknowledgements_require_explicit_ack_policy() {
+    let error = AckTestSource::start(async_nats::jetstream::consumer::AckPolicy::All)
+        .await
+        .err()
+        .expect("source must not start with a non-explicit ack policy");
+
+    assert!(
+        matches!(
+            error.downcast_ref::<BuildError>(),
+            Some(BuildError::InvalidAckPolicy { .. })
+        ),
+        "unexpected error: {error}"
     );
 }
